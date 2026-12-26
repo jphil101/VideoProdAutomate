@@ -230,7 +230,12 @@ def compute_interleave_plan(
         w_keyword = _char_weight(keyword_text)
         w_total = _char_weight(text)
 
-        if w_total > 0:
+        words = segment.get("word_timestamps") or []
+        word_index = len(before_text.split())
+        if word_index < len(words):
+            # The moment the keyword is really spoken
+            t_insert = words[word_index]["start"]
+        elif w_total > 0:
             # Insert at the start of the keyword (where the word begins being spoken)
             t_insert = w_before / w_total * segment_duration
         else:
@@ -419,7 +424,7 @@ def build_interleaved_segment(
     """
     output_path = f"temp_{script_hash}_{seg_id}.mp4"
 
-    if os.path.exists(output_path):
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
         print(f"   Interleaved video already exists for {seg_id} -> {output_path}")
         return output_path
 
@@ -473,7 +478,7 @@ def build_interleaved_segment(
 
     # Concatenate all parts into a single silent video
     concat_list = f"temp_{script_hash}_{seg_id}_concat.txt"
-    with open(concat_list, "w") as f:
+    with open(concat_list, "w", encoding="utf-8") as f:
         for p in temp_parts:
             f.write(f"file '{p}'\n")
 
@@ -488,6 +493,8 @@ def build_interleaved_segment(
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    # Only a complete file gets the real name, so an interrupted run is not reused next time
+    partial_path = f"partial_{output_path}"
     if audio_path is None:
         cmd = [
             "ffmpeg", "-y",
@@ -495,7 +502,7 @@ def build_interleaved_segment(
             "-t", str(duration),
             "-c:v", "copy",
             "-an",
-            output_path,
+            partial_path,
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
@@ -514,9 +521,10 @@ def build_interleaved_segment(
             "-c:v", "copy",
             "-af", af_filter,
             "-c:a", "aac",
-            output_path,
+            partial_path,
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.replace(partial_path, output_path)
 
     # Cleanup temporary files
     for p in temp_parts:
