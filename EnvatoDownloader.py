@@ -233,8 +233,8 @@ class EnvatoElementsDownloader:
         print("✅ Proceeding with saved session...")
         human_delay(1, 2)
 
-    def search_and_get_links(self, phrase: str, count: int) -> list[str]:
-        """Search for items and return URLs."""
+    def search_and_get_links(self, phrase: str, count: int) -> list[dict]:
+        """Search for items and return them as {"url": ..., "title": ...}."""
         print(f"\n🔍 Searching for {self.media_type}s: '{phrase}'")
         encoded_phrase = phrase.replace(" ", "+")
         if self.media_type == "photo":
@@ -347,9 +347,9 @@ class EnvatoElementsDownloader:
                 
                 project_dialog = self.page.locator("button:visible", has_text=re.compile(r"(Add.*Download|Download without license)", re.IGNORECASE)).first
                 try:
-                    if project_dialog.wait_for(state="visible", timeout=6000):
-                        print("   📝 License dialog detected. Confirming download...")
-                        project_dialog.click()
+                    project_dialog.wait_for(state="visible", timeout=6000)
+                    print("   📝 License dialog detected. Confirming download...")
+                    project_dialog.click()
                 except TimeoutError:
                     pass
                     
@@ -418,9 +418,9 @@ class EnvatoElementsDownloader:
                 
                 project_dialog = self.page.locator("button:visible", has_text=re.compile(r"(Add.*Download|Download without license)", re.IGNORECASE)).first
                 try:
-                    if project_dialog.wait_for(state="visible", timeout=6000):
-                        print("   📝 License dialog detected. Confirming download...")
-                        project_dialog.click()
+                    project_dialog.wait_for(state="visible", timeout=6000)
+                    print("   📝 License dialog detected. Confirming download...")
+                    project_dialog.click()
                 except TimeoutError:
                     pass
                     
@@ -486,7 +486,7 @@ def main():
 
     # Save the raw search term to a text file inside the segment directory
     term_file = segment_dir / "search_term.txt"
-    term_file.write_text(search_phrase)
+    term_file.write_text(search_phrase, encoding="utf-8")
     
     # We use headless=False by default so you can see it working
     downloader = EnvatoElementsDownloader(download_dir=segment_dir, headless=False, media_type=media_type)
@@ -506,7 +506,7 @@ def main():
         
         # Initial pass
         for i, link in enumerate(links, 1):
-            if downloader.download_item(i, link):
+            if downloader.download_item(i, link["url"]) is True:
                 success_count += 1
             else:
                 failed_links.append((i, link))
@@ -525,7 +525,7 @@ def main():
             failed_links.clear()
             
             for i, link in retry_queue:
-                if downloader.download_item(i, link):
+                if downloader.download_item(i, link["url"]) is True:
                     success_count += 1
                 else:
                     failed_links.append((i, link))

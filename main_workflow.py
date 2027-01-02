@@ -146,6 +146,18 @@ NVIDIA_NIM_API_KEY = os.getenv("NVIDIA_NIM_API_KEY")
 from openai import OpenAI
 from EnvatoDownloader import EnvatoElementsDownloader, BASE_DOWNLOAD_DIR, human_delay
 
+def has_content(path):
+    """True if the file exists and is not empty (a failed run can leave an empty file behind)."""
+    return os.path.exists(path) and os.path.getsize(path) > 0
+
+def run_ffmpeg(cmd):
+    """Runs FFmpeg; the last item of cmd is the output. The file only gets its real name when
+    it is complete, so an interrupted run is not mistaken for a finished one next time."""
+    output_path = cmd[-1]
+    partial_path = f"partial_{output_path}"
+    subprocess.run(cmd[:-1] + [partial_path], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    os.replace(partial_path, output_path)
+
 def check_and_install_whisper():
     try:
         import faster_whisper
@@ -195,7 +207,7 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 nim_client = OpenAI(
     base_url="https://integrate.api.nvidia.com/v1",
     api_key=NVIDIA_NIM_API_KEY
-)
+) if NVIDIA_NIM_API_KEY else None
 
 # Initialize OpenRouter client
 openrouter_client = OpenAI(
@@ -212,7 +224,7 @@ def get_script_and_segments():
     print("Step 1: Topic & Script Generation")
     script_text = ""
     if os.path.exists("CurrentScript.md"):
-        with open("CurrentScript.md", "r") as f:
+        with open("CurrentScript.md", "r", encoding="utf-8") as f:
             script_text = f.read().strip()
             
     if not script_text:
@@ -231,7 +243,7 @@ def get_script_and_segments():
         if not raw:
             raw = getattr(response.choices[0].message, 'reasoning_content', None) or ""
         script_text = raw.strip()
-        with open("CurrentScript.md", "w") as f:
+        with open("CurrentScript.md", "w", encoding="utf-8") as f:
             f.write(script_text)
         print("Generated and saved script to CurrentScript.md")
     else:
@@ -249,13 +261,13 @@ def get_script_and_segments():
     # Save a backup of the current script text indexed by its hash
     backup_script_path = f"script_{script_hash}.md"
     if not os.path.exists(backup_script_path):
-        with open(backup_script_path, "w") as f:
+        with open(backup_script_path, "w", encoding="utf-8") as f:
             f.write(script_text)
     
     # Check if we already have valid segments for this exact script
     if os.path.exists("segments.json"):
         try:
-            with open("segments.json", "r") as f:
+            with open("segments.json", "r", encoding="utf-8") as f:
                 cache_data = json.load(f)
             
             if cache_data.get("script_hash") == script_hash:
@@ -391,6 +403,8 @@ Script:
                     
             data = json.loads(extracted)
             segments = data.get("segments", [])
+            if not segments:
+                raise ValueError("the answer contains no segments")
             theme_word = data.get("theme_word", "Concept")
             theme_hex_color = data.get("theme_hex_color", "00FFFF")
             
@@ -437,7 +451,7 @@ Script:
                 print(f"⚠️  LLM hallucinated theme word. Falling back to exact substring: '{theme_word}'")
                 
             # Save to cache
-            with open("segments.json", "w") as f:
+            with open("segments.json", "w", encoding="utf-8") as f:
                 json.dump({
                     "script_hash": script_hash, 
                     "theme_word": theme_word,
@@ -459,6 +473,9 @@ Script:
                 except NameError:
                     print("No content received.")
                 raise e
+
+    print("No model could split the script into segments. See the errors above.")
+    return None
 
 def generate_voiceover_api(text, audio_path):
     # Check if audio already exists
@@ -487,7 +504,7 @@ def generate_voiceover_api(text, audio_path):
     }
     
     try:
-        response = requests.post(url, json=data, headers=headers)
+        response = requests.post(url, json=data, headers=headers, timeout=300)
         response.raise_for_status()
         
         with open(audio_path, "wb") as f:
@@ -502,18 +519,22 @@ def generate_voiceover_edge_tts(text, audio_path, voice="en-US-GuyNeural"):
     """Generate voiceover using Microsoft Edge TTS (free, no API key)."""
     import edge_tts
 
-    if os.path.exists(audio_path):
+    if has_content(audio_path):
         print(f"   Audio already exists -> {audio_path}")
         return True
 
     print(f"   Generating voiceover via Edge TTS (voice: {voice})...")
+    partial_path = f"partial_{audio_path}"
     try:
         communicate = edge_tts.Communicate(text, voice)
-        asyncio.run(communicate.save(audio_path))
+        asyncio.run(communicate.save(partial_path))
+        os.replace(partial_path, audio_path)
         print(f"   ✓ Saved {audio_path}")
         return True
     except Exception as e:
         print(f"   [!] Edge TTS failed (Error: {e})")
+        if os.path.exists(partial_path):
+            os.remove(partial_path)
         return False
         
 def transcribe_and_align(audio_path, original_text):
@@ -746,7 +767,7 @@ def process_segment_video(segment, video_path, audio_path, duration, script_hash
             output_path
         ]
         
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_ffmpeg(cmd)
     return output_path
 
 def stitch_videos(video_paths, script_hash, master_audio_path=None):
@@ -833,8 +854,12 @@ def stitch_videos(video_paths, script_hash, master_audio_path=None):
             output_path
         ])
     else:
-        # Audio: concat all audio streams
-        audio_inputs = "".join(f"[{i}:a]" for i in range(n))
+        # Audio: concat all audio streams. The crossfades shorten the video, so take the same time
+        # off the silence at the end of each segment, or the voice falls behind the picture.
+        for i, dur in enumerate(durations):
+            end = dur - CROSSFADE_DURATION if i < n - 1 else dur
+            filter_parts.append(f"[{i}:a]atrim=0:{end:.3f},asetpts=PTS-STARTPTS[a{i}]")
+        audio_inputs = "".join(f"[a{i}]" for i in range(n))
         filter_parts.append(f"{audio_inputs}concat=n={n}:v=0:a=1[aout]")
         filter_complex = ";\n".join(filter_parts)
         
@@ -857,7 +882,7 @@ def stitch_videos(video_paths, script_hash, master_audio_path=None):
     except subprocess.CalledProcessError:
         print("   ⚠️  Crossfade failed, falling back to simple concat...")
         concat_txt = f"concat_{script_hash}.txt"
-        with open(concat_txt, "w") as f:
+        with open(concat_txt, "w", encoding="utf-8") as f:
             for vp in video_paths:
                 f.write(f"file '{vp}'\n")
                 
@@ -876,7 +901,8 @@ def create_ass(segment_durations, theme_word, theme_hex_color, script_hash):
     theme_start = None
     theme_end = None
 
-    if theme_hex_color and len(theme_hex_color) == 6:
+    theme_hex_color = (theme_hex_color or "").lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", theme_hex_color):
         R, G, B = theme_hex_color[0:2], theme_hex_color[2:4], theme_hex_color[4:6]
         ass_color = f"&H00{B}{G}{R}"
     else:
@@ -898,11 +924,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     current_time = 0.0
     
     def format_time_ass(seconds):
-        hours = int(seconds // 3600)
-        minutes = int((seconds % 3600) // 60)
-        secs = int(seconds % 60)
-        cs = int(round((seconds - int(seconds)) * 100))
-        return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
+        cs = round(seconds * 100)
+        return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
         
     def write_chunks(words_data, global_offset, max_end_time):
         nonlocal ass_content
@@ -1003,7 +1026,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             write_chunks(words_data, start_time, end_time)
         
     ass_path = f"subtitles_{script_hash}.ass"
-    with open(ass_path, "w") as f:
+    with open(ass_path, "w", encoding="utf-8") as f:
         f.write(ass_content)
         
     return theme_start, theme_end, ass_path
@@ -1138,19 +1161,20 @@ Output ONLY a comma-separated list of the numbers representing your ranking (e.g
             response = client_to_use.chat.completions.create(
                 model=model_to_use,
                 messages=[{"role": "user", "content": prompt}],
-                max_tokens=512,
+                max_tokens=2048,
                 temperature=0.1,
                 timeout=30.0
             )
-            content = response.choices[0].message.content.strip()
+            content = (response.choices[0].message.content or "").strip()
+            if not re.search(r'\d', content):
+                raise ValueError("the answer contains no ranking")
             print(f"   [LLM Ranking ({provider.upper()}: {model_to_use})] Assessing titles against voiceover: '{voiceover}'")
             for i, link in enumerate(links):
                 print(f"      {i+1}. {link['title']}")
             print(f"   [LLM Ranking] Chosen Order: {content}")
             
-            import re
             indices = [int(idx) for idx in re.findall(r'\d+', content)]
-            valid_indices = [idx - 1 for idx in indices if 1 <= idx <= len(links)]
+            valid_indices = list(dict.fromkeys(idx - 1 for idx in indices if 1 <= idx <= len(links)))
             
             # Add any missing indices
             for i in range(len(links)):
@@ -1160,7 +1184,7 @@ Output ONLY a comma-separated list of the numbers representing your ranking (e.g
             ranked_links = [links[i] for i in valid_indices[:len(links)]]
             return ranked_links
         except Exception as e:
-            print(f"   ⚠️  Failed to rank videos via {model}: {e}.")
+            print(f"   ⚠️  Failed to rank videos via {model_to_use}: {e}.")
             
     print("   ⚠️  All models failed to rank videos. Falling back to default order.")
     return links
@@ -1326,9 +1350,9 @@ def main():
                             
                             res = downloader.trigger_download(link_idx + 1, link_obj["url"])
                             if res == "UNAUTHORIZED":
+                                failed_downloads.extend([q["seg"] for q in queue] + [a["queue_item"]["seg"] for a in active_downloads] + [item["seg"]])
                                 queue.clear()
                                 active_downloads.clear()
-                                failed_downloads.extend([q["seg"] for q in queue] + [a["queue_item"]["seg"] for a in active_downloads] + [item["seg"]])
                                 unauthorized_attempts += 1
                                 if unauthorized_attempts == 1:
                                     print("\n" + "!" * 60 + "\n [Recovery Mode 1] Log in to Envato. Will auto-retry in 5 mins.\n" + "!" * 60)
@@ -1375,7 +1399,6 @@ def main():
                         downloaded_zips = [f for f in os.listdir(cache_dir) if f.lower().endswith('.zip')]
                         for zf in downloaded_zips:
                             try:
-                                import zipfile
                                 with zipfile.ZipFile(cache_dir / zf, 'r') as z: z.extractall(cache_dir)
                                 os.remove(cache_dir / zf)
                             except: pass
@@ -1429,7 +1452,7 @@ def main():
                 else:
                     print(f"   CRITICAL ERROR: No fallback video available for {seg_id}!")
         
-    if not segments:
+    if not video_paths:
         print("No segments have videos. Exiting.")
         return
 
@@ -1463,8 +1486,8 @@ def main():
             for phrase in missing_dynamic:
                 links = downloader.search_and_get_links(phrase, 1)
                 if links:
-                    success = downloader.download_item(1, links[0])
-                    if success:
+                    success = downloader.download_item(1, links[0]["url"])
+                    if success is True:
                         downloaded_photos = [f for f in os.listdir(dst_subthemes) if f.startswith("1_")]
                         for photo in downloaded_photos:
                             ext = os.path.splitext(photo)[1]
@@ -1512,7 +1535,7 @@ def main():
         
         audio_ready = False
         
-        if os.path.exists(full_audio_path):
+        if has_content(full_audio_path):
             print(f"   ✅ Using cached master audio: {full_audio_path}")
             audio_ready = True
             
@@ -1561,6 +1584,10 @@ def main():
                         import shutil
                         shutil.copy2(manual_path, full_audio_path)
             
+        if not has_content(full_audio_path):
+            print("Full audio missing. Exiting.")
+            return
+
         aligned_words = transcribe_and_align(full_audio_path, full_text)
         
         audio_dur = get_audio_duration(full_audio_path)
@@ -1633,7 +1660,7 @@ def main():
         if fallback_needed:
             for seg in segments:
                 seg_id = seg["segment_id"]
-                if not os.path.exists(f"{script_hash}_{seg_id}_audio.mp3"):
+                if not has_content(f"{script_hash}_{seg_id}_audio.mp3"):
                     missing_audio_segments.append(seg)
         else:
             for seg in segments:
@@ -1642,10 +1669,10 @@ def main():
                 if not generate_voiceover_api(seg["voiceover_text"], audio_path):
                     print("\n[!] ElevenLabs API call failed. Switching to fallback.")
                     fallback_needed = True
-                    if not os.path.exists(audio_path):
+                    if not has_content(audio_path):
                         missing_audio_segments.append(seg)
                     for r_seg in segments[segments.index(seg)+1:]:
-                        if not os.path.exists(f"{script_hash}_{r_seg['segment_id']}_audio.mp3"):
+                        if not has_content(f"{script_hash}_{r_seg['segment_id']}_audio.mp3"):
                             missing_audio_segments.append(r_seg)
                     break
                     
@@ -1687,12 +1714,8 @@ def main():
                 print("✅ Manual audio mapping complete!")
 
     # Verify all audio is present before proceeding
-    if whisper_available:
-        if not os.path.exists(f"full_audio_{script_hash}.mp3"):
-            print("Full audio missing. Exiting.")
-            return
-    else:
-        segments = [s for s in segments if os.path.exists(f"{script_hash}_{s['segment_id']}_audio.mp3")]
+    if not whisper_available:
+        segments = [s for s in segments if has_content(f"{script_hash}_{s['segment_id']}_audio.mp3")]
         if not segments:
             print("No segments have audio. Exiting.")
             return
